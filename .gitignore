@@ -12,3 +12,6 @@ torch_home/
 
 # Generated outputs
 outputs/
+
+# Isolated implementation worktrees
+.worktrees/
