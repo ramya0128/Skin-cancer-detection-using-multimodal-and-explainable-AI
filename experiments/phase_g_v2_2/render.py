@@ -1,6 +1,23 @@
 from __future__ import annotations
 
 from experiments.phase_g.generate import SyntheticPatient, render_patient
+from experiments.phase_g_v2_2.generator import make_conflicting_condition_assignments
+import numpy as np
+
+
+def make_conflicting_split_assignments(
+    patient_ids: list[str],
+    *,
+    master_seed: int,
+) -> dict[str, str]:
+    if isinstance(master_seed, bool) or not isinstance(master_seed, int):
+        raise ValueError("master_seed must be an integer")
+    if master_seed < 0 or master_seed > 2**32 - 1:
+        raise ValueError("master_seed must lie in the supported uint32 range")
+    return make_conflicting_condition_assignments(
+        list(patient_ids),
+        np.random.default_rng(master_seed),
+    )
 
 
 def render_conflicting_patient(

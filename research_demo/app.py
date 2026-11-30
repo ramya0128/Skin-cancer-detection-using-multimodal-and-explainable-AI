@@ -17,13 +17,20 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from common import META as PROJECT_METADATA_PATH
-from data_utils import classification_metrics, load_npz_safely
+from data_utils import (
+    classification_metrics,
+    environment_report,
+    load_npz_safely,
+    verify_artifact_hash,
+)
 from research_demo.inference import (
     CasePrediction,
     CaseRuntime,
     ClinicalInputs,
     load_case_runtime,
+    load_case_runtime_v2,
     predict_uploaded_case,
+    predict_uploaded_case_v2,
     prepare_uploaded_image,
 )
 
@@ -127,6 +134,16 @@ def _cached_case_runtime(
 ) -> CaseRuntime:
     del artifact_signature
     return load_case_runtime(Path(project_root), Path(metadata_path))
+
+
+@st.cache_resource(show_spinner=False)
+def _cached_case_runtime_v2(
+    project_root: str,
+    metadata_path: str,
+    artifact_signature: tuple[tuple[str, int], ...],
+) -> CaseRuntime:
+    del artifact_signature
+    return load_case_runtime_v2(Path(project_root), Path(metadata_path))
 
 
 def required_array(
@@ -348,6 +365,36 @@ def render_overview() -> None:
     metric_columns[2].metric("Classes", f"{class_count}" if class_count is not None else "N/A")
     metric_columns[3].metric("Frozen branch checkpoints", f"{model_count}/2")
 
+    st.markdown("### Artifact integrity")
+    manifest_path = PROJECT_ROOT / "artifact_manifest.json"
+    manifest = load_json(
+        str(manifest_path),
+        manifest_path.stat().st_mtime_ns,
+    ) if manifest_path.is_file() else None
+    artifact_checks = []
+    if manifest is not None:
+        for record in manifest.get("output_files", []):
+            expected = record.get("sha256")
+            if not expected:
+                continue
+            relative_path = record.get("label", "")
+            if relative_path.startswith("outputs\\"):
+                relative_path = relative_path.replace("\\", "/")
+            artifact_path = PROJECT_ROOT / relative_path
+            if artifact_path.is_file():
+                result = verify_artifact_hash(artifact_path, expected)
+                artifact_checks.append(result["valid"])
+    if artifact_checks:
+        valid_count = sum(artifact_checks)
+        st.caption(
+            f"Manifest hash checks: {valid_count}/{len(artifact_checks)} "
+            f"saved artifacts match their recorded SHA-256 values."
+        )
+        if valid_count != len(artifact_checks):
+            st.warning("One or more saved artifacts differ from the manifest. Displayed results are not reauthorized.")
+    else:
+        st.caption("Manifest hash status unavailable.")
+
     st.markdown("## Two separate research tracks")
     left, right = st.columns(2, gap="large")
     with left:
@@ -399,6 +446,26 @@ def render_real_results() -> None:
     )
 
     try:
+        v2_summary_path = OUTPUTS / "real_data_v2" / "v2_summary.json"
+        if v2_summary_path.is_file():
+            v2_data = json.loads(v2_summary_path.read_text(encoding="utf-8"))
+            img_v2 = v2_data["oof_convnext_v2"]
+            cwf_v2 = v2_data["oof_cwf_v2"]
+            st.markdown("### Model upgrade comparison (`v1` vs `v2` 5-fold OOF)")
+            st.dataframe(
+                pd.DataFrame(
+                    [
+                        {"Model": "v1 · ViT-B/16 (image)", "Accuracy": 0.6570, "Macro-F1": 0.5860, "NLL": 0.8990},
+                        {"Model": "v2 · ConvNeXt-Small + TTA (image)", "Accuracy": img_v2["accuracy"], "Macro-F1": img_v2["macro_f1"], "NLL": img_v2["nll"]},
+                        {"Model": "v1 · CWF fusion", "Accuracy": 0.7410, "Macro-F1": 0.6340, "NLL": 0.7500},
+                        {"Model": "v2 · CWF fusion (nested OOF)", "Accuracy": cwf_v2["accuracy"], "Macro-F1": cwf_v2["macro_f1"], "NLL": cwf_v2["nll"]},
+                    ]
+                ),
+                hide_index=True,
+                width="stretch",
+            )
+            st.divider()
+
         bundle = load_real_bundle()
         classes = bundle["classes"]
         partition = st.radio(
@@ -822,6 +889,121 @@ def render_synthetic_status() -> None:
     except (FileNotFoundError, KeyError, ValueError, OSError) as exc:
         st.warning(f"Historical pilot result is not available: {exc}")
 
+    stage6_dir = PROJECT_ROOT / "outputs" / "synthetic_phase_g_v2_2"
+    stage6_cond_csv = stage6_dir / "stage6_condition_metrics.csv"
+    stage6_contrasts_csv = stage6_dir / "stage6_contrasts.csv"
+    if stage6_cond_csv.is_file():
+        st.divider()
+        st.markdown("#### Phase G v2.2 five-condition results (Stage 6)")
+        st.dataframe(pd.read_csv(stage6_cond_csv), hide_index=True, width="stretch")
+        if stage6_contrasts_csv.is_file():
+            st.markdown("#### Primary NLL contrasts (10,000 bootstrap replicates, Holm-adjusted)")
+            st.dataframe(pd.read_csv(stage6_contrasts_csv), hide_index=True, width="stretch")
+
+
+def render_external_eval() -> None:
+    _section_header(
+        "06 · External evaluation",
+        "HAM10000 dermoscopy generalization & DDI access status",
+        "Evaluates the frozen PAD-UFES-20 ViT-B/16 checkpoint without retraining or clinical-variable imputation.",
+    )
+    eval_path = PROJECT_ROOT / "outputs" / "external_eval" / "ham10000" / "evaluation.json"
+    if not eval_path.is_file():
+        st.info("HAM10000 external evaluation has not been generated yet.")
+        return
+    data = json.loads(eval_path.read_text(encoding="utf-8"))
+    m = data["metrics"]
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Mapped images", f"{data['mapped_image_count']:,}")
+    c2.metric("Accuracy", f"{m['accuracy']:.4f}")
+    c3.metric("Macro-F1", f"{m['macro_f1']:.4f}")
+    c4.metric("Macro AUROC", f"{m['macro_auroc']:.4f}")
+    st.caption(f"Checkpoint SHA-256: `{data['checkpoint_sha256']}` · CWF fusion evaluated: `{data['cwf_evaluated']}`")
+
+    fig_cm = PROJECT_ROOT / "outputs" / "external_eval" / "ham10000" / "figures" / "ham10000_confusion_matrix.png"
+    fig_dist = PROJECT_ROOT / "outputs" / "external_eval" / "ham10000" / "figures" / "ham10000_class_distribution.png"
+    col_a, col_b = st.columns(2)
+    if fig_dist.is_file():
+        col_a.image(str(fig_dist), caption="HAM10000 raw diagnosis distribution", width="stretch")
+    if fig_cm.is_file():
+        col_b.image(str(fig_cm), caption="Mapped-truth (3) by 6-way prediction confusion matrix", width="stretch")
+    st.info("DDI status: `registration_required` (not acquired or evaluated; kept separate from HAM10000).")
+
+
+def render_robustness_lab() -> None:
+    _section_header(
+        "07 · Robustness laboratory",
+        "Controlled manipulations, tamper detection, and explanation stability",
+        "Measures frozen ViT robustness on 180 PAD-UFES-20 originals (4,320 tampered images), separate tamper detection/localization, and explanation stability.",
+    )
+    rob_dir = PROJECT_ROOT / "outputs" / "robustness"
+    eval_json = rob_dir / "robustness_evaluation.json"
+    if not eval_json.is_file():
+        st.info("Robustness evaluation outputs are not available yet.")
+        return
+    rob_data = json.loads(eval_json.read_text(encoding="utf-8"))
+    base = rob_data["original_baseline"]
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Originals", f"{rob_data['originals_count']}")
+    c2.metric("Tampered images", f"{rob_data['tampered_count']:,}")
+    c3.metric("Clean accuracy", f"{base['accuracy']:.4f}")
+    c4.metric("Clean NLL", f"{base['nll']:.4f}")
+
+    metrics_csv = rob_dir / "metrics_by_manipulation.csv"
+    if metrics_csv.is_file():
+        st.markdown("#### Classifier robustness by manipulation and severity")
+        st.dataframe(pd.read_csv(metrics_csv), hide_index=True, width="stretch")
+    sum_png = rob_dir / "robustness_summary.png"
+    if sum_png.is_file():
+        st.image(str(sum_png), caption="Frozen ViT accuracy and prediction consistency across manipulations", width="stretch")
+
+    tamper_json = rob_dir / "tamper_detection" / "tamper_metrics.json"
+    if tamper_json.is_file():
+        tm = json.loads(tamper_json.read_text(encoding="utf-8"))
+        st.divider()
+        st.markdown("#### Dedicated tamper detector & localizer (separate from lesion classifier)")
+        t1, t2, t3, t4 = st.columns(4)
+        t1.metric("Binary detection acc", f"{tm['binary_detection_accuracy']:.4f}")
+        t2.metric("Binary AUROC", f"{tm['binary_detection_auroc']:.4f}")
+        t3.metric("Occlusion mean IoU", f"{tm['occlusion_mean_iou']:.4f}")
+        t4.metric("Occlusion mean Dice", f"{tm['occlusion_mean_dice']:.4f}")
+
+    exp_csv = rob_dir / "explanations" / "explanation_stability_summary.csv"
+    exp_png = rob_dir / "explanations" / "tampered_explanations_grid.png"
+    if exp_csv.is_file():
+        st.divider()
+        st.markdown("#### Explanation stability (original vs. tampered)")
+        st.dataframe(pd.read_csv(exp_csv), hide_index=True, width="stretch")
+    if exp_png.is_file():
+        st.image(str(exp_png), caption="Sample tampered image and 4 explanation maps", width="stretch")
+
+
+def render_research_reporting() -> None:
+    _section_header(
+        "08 · Research reporting",
+        "Integrated cross-track summary, Phase A–J tracking, and downloads",
+        "Keeps real-data, external, robustness, and synthetic estimands separated while surfacing reproducible artifacts.",
+    )
+    reports_dir = PROJECT_ROOT / "outputs" / "reports"
+    overview_png = reports_dir / "integrated_overview.png"
+    cross_csv = reports_dir / "cross_track_summary.csv"
+    report_md = reports_dir / "integrated_scientific_report.md"
+    tracking_md = reports_dir / "phase_a_j_tracking.md"
+    if not cross_csv.is_file():
+        st.info("Integrated Stage 7 reports have not been generated yet.")
+        return
+    if overview_png.is_file():
+        st.image(str(overview_png), caption="Integrated cross-track overview", width="stretch")
+    st.markdown("#### Cross-track summary table")
+    st.dataframe(pd.read_csv(cross_csv), hide_index=True, width="stretch")
+    for label, path in (
+        ("Download integrated_scientific_report.md", report_md),
+        ("Download phase_a_j_tracking.md", tracking_md),
+        ("Download cross_track_summary.csv", cross_csv),
+    ):
+        if path.is_file():
+            st.download_button(label, data=path.read_bytes(), file_name=path.name)
+
 
 def render_limitations() -> None:
     _section_header(
@@ -868,6 +1050,18 @@ def render_limitations() -> None:
     st.write(
         "The dashboard reads frozen outputs under `outputs/` and the existing image cache. "
         "It does not train models, run held-out inference, generate patients, or change authorization settings."
+    )
+    report = environment_report()
+    st.markdown("### Runtime environment")
+    st.json(
+        {
+            "platform": report["platform"],
+            "python": report["python"],
+            "executable": report["executable"],
+            "packages": report["packages"],
+            "SKIN_RESEARCH_METADATA": report["skin_research_metadata"],
+        },
+        expanded=False,
     )
     st.caption("For exact artifact status and hashes, see the repository's existing `artifact_manifest.json` and `ARTIFACT_AUDIT.md`.")
 
@@ -1054,6 +1248,11 @@ def render_upload_case() -> None:
         "The uploaded image and clinical values are processed in memory for this session. "
         "No model is trained and no research artifact is changed."
     )
+    model_choice = st.radio(
+        "Model version",
+        ["v2 · ConvNeXt-Small + TTA (Recommended)", "v1 · ViT-B/16 (Baseline)"],
+        horizontal=True,
+    )
     with st.form("upload_case_form"):
         image_column, clinical_column = st.columns([1, 2], gap="large")
         with image_column:
@@ -1136,6 +1335,28 @@ def render_upload_case() -> None:
                     case_inputs,
                     runtime,
                 )
+                if model_choice.startswith("v2"):
+                    runtime = _cached_case_runtime_v2(
+                        str(PROJECT_ROOT),
+                        str(metadata_path),
+                        signature,
+                    )
+                    prediction = predict_uploaded_case_v2(
+                        image_tensor,
+                        case_inputs,
+                        runtime,
+                    )
+                else:
+                    runtime = _cached_case_runtime(
+                        str(PROJECT_ROOT),
+                        str(metadata_path),
+                        signature,
+                    )
+                    prediction = predict_uploaded_case(
+                        image_tensor,
+                        case_inputs,
+                        runtime,
+                    )
                 image_rgb = (
                     image_tensor[0]
                     .permute(1, 2, 0)
@@ -1216,19 +1437,27 @@ def main() -> None:
         "Navigate",
         [
             "Overview",
+            "Upload case",
             "Real-data results",
             "Explainability gallery",
             "Upload case",
             "Synthetic benchmark",
+            "External evaluation",
+            "Robustness laboratory",
+            "Synthetic benchmark",
+            "Research reporting",
             "Limitations",
         ],
         label_visibility="collapsed",
     )
     st.sidebar.divider()
     st.sidebar.caption("Local only · saved models · ephemeral upload inference")
+    st.sidebar.caption("Local only · saved models · not a diagnostic tool")
 
     if page == "Overview":
         render_overview()
+    elif page == "Upload case":
+        render_upload_case()
     elif page == "Real-data results":
         render_real_results()
     elif page == "Explainability gallery":
@@ -1237,6 +1466,15 @@ def main() -> None:
         render_upload_case()
     elif page == "Synthetic benchmark":
         render_synthetic_status()
+    elif page == "External evaluation":
+        render_external_eval()
+    elif page == "Robustness laboratory":
+        render_robustness_lab()
+    elif page == "Research reporting":
+    elif page == "Synthetic benchmark":
+        render_synthetic_status()
+    else:
+        render_research_reporting()
     else:
         render_limitations()
 

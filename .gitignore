@@ -10,6 +10,11 @@ cache/
 # Downloaded pretrained weights
 torch_home/
 
+# External research datasets and derived evaluations
+data/external/
+data/robustness/
+outputs/external_eval/
+
 # Generated outputs
 outputs/
 

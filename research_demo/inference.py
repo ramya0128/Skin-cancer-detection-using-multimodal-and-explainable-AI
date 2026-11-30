@@ -539,3 +539,107 @@ def predict_uploaded_case(
         ),
         cwf_normalization_constant=cwf_normalization_constant,
     )
+
+
+def _convnext_gradcam_map(
+    model: torch.nn.Module,
+    normalized_image: torch.Tensor,
+    target_class: int,
+) -> np.ndarray:
+    activations: list[torch.Tensor] = []
+    handle = model.features[-1].register_forward_hook(
+        lambda _m, _inp, out: activations.append(out)
+    )
+    try:
+        x = normalized_image.clone().detach().requires_grad_(True)
+        logits = model(x)
+        score = logits[0, target_class]
+        grads = torch.autograd.grad(score, activations[0])[0]
+    finally:
+        handle.remove()
+    weights = grads.mean(dim=(2, 3), keepdim=True)
+    cam = torch.relu((activations[0] * weights).sum(dim=1, keepdim=True))
+    cam_14 = torch.nn.functional.interpolate(cam, size=(14, 14), mode="bilinear", align_corners=False)
+    arr = cam_14[0, 0].detach().cpu().numpy().astype(np.float32)
+    hi = float(arr.max())
+    if hi > 1e-8:
+        arr = (arr - float(arr.min())) / max(1e-8, hi - float(arr.min()))
+    else:
+        arr = np.zeros((14, 14), dtype=np.float32)
+    return np.clip(arr, 0.0, 1.0)
+
+
+def load_case_runtime_v2(
+    project_root: Path,
+    metadata_path: Path,
+    device: torch.device | str | None = None,
+) -> CaseRuntime:
+    from experiments.real_data_v2.train_v2 import build_convnext_small
+
+    project_root = Path(project_root)
+    v2_dir = project_root / "outputs" / "real_data_v2"
+    ckpt_path = v2_dir / "convnext_final_v2.pt"
+    summary_path = v2_dir / "v2_summary.json"
+    if not ckpt_path.is_file() or not summary_path.is_file():
+        raise FileNotFoundError("required real_data_v2 artifacts are missing")
+
+    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    xgb_weights = np.asarray(summary["cwf_weights_v2"], dtype=np.float64)
+    clinical_runtime = load_clinical_runtime(project_root, Path(metadata_path))
+    resolved_device = (
+        torch.device(device)
+        if device is not None
+        else torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    )
+    model = build_convnext_small(num_classes=len(clinical_runtime.class_names), pretrained=False).to(resolved_device)
+    model.load_state_dict(torch.load(ckpt_path, map_location=resolved_device, weights_only=True))
+    model.eval()
+    return CaseRuntime(
+        clinical=clinical_runtime,
+        vit_model=model,
+        device=resolved_device,
+        xgb_weights=xgb_weights,
+    )
+
+
+def predict_uploaded_case_v2(
+    image: torch.Tensor,
+    inputs: ClinicalInputs,
+    runtime: CaseRuntime,
+) -> CasePrediction:
+    from experiments.phase_f.image_eval import _normalized_model_inputs
+
+    if not isinstance(image, torch.Tensor) or image.shape != (1, 3, 224, 224):
+        raise ValueError("image must contain one RGB 224x224 case")
+
+    clinical_prediction = predict_clinical(inputs, runtime.clinical)
+    norm_img = _normalized_model_inputs(image, runtime.device)
+    runtime.vit_model.eval()
+    with torch.inference_mode():
+        views = [
+            norm_img,
+            torch.flip(norm_img, dims=[-1]),
+            torch.flip(norm_img, dims=[-2]),
+            torch.flip(norm_img, dims=[-1, -2]),
+        ]
+        probs_t = sum(torch.softmax(runtime.vit_model(v), dim=1) for v in views) / 4.0
+    img_probs = _validate_probability_matrix(probs_t.cpu().numpy(), expected_rows=1)[0]
+    cwf_probs = fuse_cwf(clinical_prediction.probabilities, img_probs, runtime.xgb_weights)
+    cwf_norm = float(
+        (runtime.xgb_weights * clinical_prediction.probabilities + (1.0 - runtime.xgb_weights) * img_probs).sum()
+    )
+    cwf_idx = int(np.argmax(cwf_probs))
+    gradcam = _convnext_gradcam_map(runtime.vit_model, norm_img, cwf_idx)
+    xgb_w = float(runtime.xgb_weights[cwf_idx])
+    return CasePrediction(
+        clinical=clinical_prediction,
+        vit_probabilities=img_probs,
+        vit_predicted_class_index=int(np.argmax(img_probs)),
+        cwf_probabilities=cwf_probs,
+        cwf_predicted_class_index=cwf_idx,
+        gradcam_map=gradcam,
+        xgb_weight=xgb_w,
+        xgb_weighted_term=float(xgb_w * clinical_prediction.probabilities[cwf_idx]),
+        vit_weighted_term=float((1.0 - xgb_w) * img_probs[cwf_idx]),
+        cwf_normalization_constant=cwf_norm,
+    )

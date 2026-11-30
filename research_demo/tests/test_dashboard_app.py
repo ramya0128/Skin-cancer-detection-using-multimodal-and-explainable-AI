@@ -47,6 +47,13 @@ class DashboardPageTests(unittest.TestCase):
         )
         self.assertEqual(support, "7")
 
+    def test_new_research_pages_render_without_exceptions(self):
+        app = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
+        navigation = next(widget for widget in app.radio if widget.label == "Navigate")
+        for page_name in ("External evaluation", "Robustness laboratory", "Research reporting"):
+            page_app = navigation.set_value(page_name).run()
+            self.assertEqual(len(page_app.exception), 0, f"Exception on {page_name}")
+
         partition = next(
             widget
             for widget in app.radio
@@ -59,6 +66,13 @@ class DashboardPageTests(unittest.TestCase):
             if metric.label == "MEL frozen-test support"
         )
         self.assertEqual(support, "7")
+
+    def test_new_research_pages_render_without_exceptions(self):
+        app = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
+        navigation = next(widget for widget in app.radio if widget.label == "Navigate")
+        for page_name in ("External evaluation", "Robustness laboratory", "Research reporting"):
+            page_app = navigation.set_value(page_name).run()
+            self.assertEqual(len(page_app.exception), 0, f"Exception on {page_name}")
 
 
 if __name__ == "__main__":

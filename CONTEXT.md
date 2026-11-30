@@ -1,6 +1,6 @@
 # Project Context and Handoff
 
-**Updated:** 2026-11-21
+**Updated:** 2026-11-24
 
 ## Project in one paragraph
 
@@ -10,6 +10,24 @@ It contains a real-data PAD-UFES-20 notebook pipeline and a synthetic Phase G
 pipeline. Keep their datasets, model results, explanation targets, and
 scientific claims separate. The repository-wide component map is in
 [ARCHITECTURE.md](./ARCHITECTURE.md).
+
+## Milestones to date
+
+- Built and froze the real-data patient-level split, ViT image branch,
+  XGBoost clinical branch, CWF late fusion, and modality-Shapley analyses.
+- Audited the saved TreeSHAP and image-explainer results. Phase F faithfulness,
+  stability, and intervention work was later executed as exploratory analysis;
+  the reused frozen test set does not support confirmatory claims.
+- Developed the synthetic Phase G pilot and the v2/v2.1/v2.2 implementation
+  path. The historical pilot is not evidence that the remaining v2.2 conditions
+  have run.
+- Built a local Streamlit research dashboard, including an upload-case flow
+  using the saved ViT and XGBoost models plus CWF fusion. A generated,
+  non-dataset image was used for a smoke test; the upload is not a research
+  result.
+- Continued local engineering hardening in the month plan: artifact-integrity
+  checks, row-alignment validation, the conflicting-cue renderer correction,
+  and a limited classifier-robustness measurement scaffold.
 
 ## Current status
 
@@ -22,6 +40,8 @@ scientific claims separate. The repository-wide component map is in
 | Phase G v1 | Balanced synthetic pilot artifacts exist | Historical pilot is not a fresh holdout |
 | Phase G v2/v2.1 | Validation-only implementations | Use frozen models; no remaining-condition authorization |
 | Phase G v2.2 | Engineering foundation exists; prospective protocol is draft and blocked | No condition experiment, fresh cohort, or held-out evaluation is authorized |
+| Research dashboard | Upload-case flow implemented and smoke-tested with a generated input | Local demo only; not a diagnostic tool or new research evidence |
+| Local month-plan engineering | Targeted suites passed on 2026-11-23; changes remain local | No Phase G execution, held-out inference, or push was performed |
 
 ## Real-data pipeline and saved artifacts
 
@@ -75,19 +95,18 @@ with independent 0.85 share retention. Images use a label-independent
 synthetic lesion and background, an exact lesion mask, and an exterior marker
 for the image cue; the clinical cue is a separate category.
 
-### Recent image-tampering change — not runtime-verified
+### Conflicting-cue renderer correction — tested
 
 The shared renderer now accepts and forwards conflicting orientation into cue
 generation; conflicting splits require a complete orientation mapping. The
 v2.2 wrapper delegates to that shared renderer. The v2.2 condition API and
 conflicting renderer reject test-partition rendering. Generated-patient tests
-were added for cue distributions, marker encoding, mask invariance,
-determinism, split orientation, and test-generation refusal.
+cover cue distributions, marker encoding, mask invariance, determinism, split
+orientation, and test-generation refusal. The Phase G v2.2 suite, including
+these renderer checks, passed with 75 tests on 2026-11-23.
 
-These tests have **not** run. The focused Python test command could not start
-because the sandbox could not reach its local proxy. Pylance reported no
-diagnostics in the changed files, which is not runtime test evidence. Details
-are in
+The earlier sandbox/network issue that prevented running these tests is
+resolved for that test run. Details are in
 [IMAGE_TAMPERING_IMPLEMENTATION_REPORT.md](./outputs/synthetic_phase_g_v2_2/IMAGE_TAMPERING_IMPLEMENTATION_REPORT.md).
 
 ### v2.2 authorization and blockers
@@ -115,6 +134,38 @@ Do not train the 15 condition models, generate the fresh evaluation cohort,
 render test records, run held-out inference, or change authorization settings
 until the investigator has approved the protocol and supplied explicit
 hash-bound authorization.
+
+## Month-execution status
+
+Local implementation work remains separate from scientific execution:
+
+- Week 1 dashboard hardening added artifact SHA-256 verification, row-key
+  alignment and duplicate-key validation, runtime/package reporting, and
+  integrity tests. The dashboard also surfaces saved-artifact hash status.
+- Week 2 pipeline readiness fixed a stale conflicting-generator import and
+  verified the orientation-aware renderer. The static runner remains
+  fail-closed, and no condition or test cohort has run.
+- Week 3 synthetic execution remains blocked until investigator approval and a
+  hash-bound authorization record exist.
+- Week 4 classifier robustness infrastructure exists only as a separate
+  before/after measurement package. It is not a tamper detector; only the
+  brightness perturbation is currently implemented, while the other listed
+  transforms are reserved and fail explicitly.
+
+On 2026-11-23, the focused verification reported 23 dashboard tests, 75
+Phase G v2.2 tests, 3 Phase F grouped-Shapley tests, and 3 image-integrity
+tests passing. The dashboard health check also passed. The project was
+launched locally in separate runs; those checks do not imply a server is
+currently running.
+
+A dedicated tamper detector or localizer requires a separate manipulated-image
+dataset with pixel/region ground-truth masks. No detector claims or localization
+outputs exist in the current implementation.
+
+The current worktree contains local, uncommitted implementation/documentation
+changes. They have not been pushed. Changes to frozen research outputs,
+checkpoints, split data, caches, and Phase G authorization settings were not
+part of the month-plan engineering work.
 
 ## Explanation status and interpretation
 
@@ -146,11 +197,13 @@ Never report these targets as interchangeable. See
 
 ## Safe next steps
 
-1. Enable local network access for the sandbox, then run the focused
-   generator tests:
+1. Review and preserve the current local working-tree changes; rerun the
+   focused suites if those files change further:
 
    ```powershell
-   .\.venv\Scripts\python.exe -m unittest experiments.phase_g_v2_2.tests.test_data experiments.phase_g_v2_2.tests.test_conflicting_generator
+   python -m unittest discover -s experiments\phase_g_v2_2\tests
+   python -m unittest discover -s research_demo\tests
+   python -m unittest discover -s experiments\tests
    ```
 
 2. Resolve and approve the v2.2 protocol, statistical decisions, cohort

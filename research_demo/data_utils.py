@@ -1,10 +1,73 @@
 from __future__ import annotations
 
 from datetime import datetime
+import hashlib
+import importlib.metadata
+import os
+import platform
+import sys
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+
+
+def verify_artifact_hash(path: Path, expected_sha256: str) -> dict[str, Any]:
+    if not path.is_file():
+        return {
+            "valid": False,
+            "error": f"Artifact is missing: {path}",
+            "sha256": None,
+        }
+    digest = hashlib.sha256()
+    with path.open("rb") as file:
+        for chunk in iter(lambda: file.read(1024 * 1024), b""):
+            digest.update(chunk)
+    actual = digest.hexdigest()
+    if actual.lower() != str(expected_sha256).lower():
+        return {
+            "valid": False,
+            "error": f"SHA-256 mismatch for {path.name}",
+            "sha256": actual,
+        }
+    return {"valid": True, "error": None, "sha256": actual}
+
+
+def validate_aligned_rows(
+    row_keys: np.ndarray,
+    labels: np.ndarray,
+    probabilities: np.ndarray,
+    *,
+    key_name: str,
+) -> np.ndarray:
+    keys = np.asarray(row_keys)
+    truth = np.asarray(labels)
+    probs = np.asarray(probabilities)
+    if keys.ndim != 1 or truth.ndim != 1 or probs.ndim != 2:
+        raise ValueError(f"{key_name} and prediction arrays must be aligned one-dimensional/two-dimensional rows")
+    if len(keys) != len(truth) or len(keys) != len(probs):
+        raise ValueError(f"{key_name} counts do not match labels or probabilities")
+    if len(keys) != len(np.unique(keys)):
+        raise ValueError(f"{key_name} contains duplicate row keys")
+    if not np.issubdtype(keys.dtype, np.str_) and keys.dtype != object:
+        raise ValueError(f"{key_name} must contain string or identifier values")
+    return keys.copy()
+
+
+def environment_report() -> dict[str, Any]:
+    packages: dict[str, str] = {}
+    for name in ("numpy", "pandas", "streamlit", "torch", "xgboost", "scikit-learn"):
+        try:
+            packages[name] = importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            packages[name] = "not-installed"
+    return {
+        "platform": platform.platform(),
+        "python": sys.version,
+        "executable": sys.executable,
+        "packages": packages,
+        "skin_research_metadata": os.environ.get("SKIN_RESEARCH_METADATA"),
+    }
 
 
 def load_npz_safely(path: Path) -> tuple[dict[str, np.ndarray], dict[str, str]]:

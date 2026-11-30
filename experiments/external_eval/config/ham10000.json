@@ -1,0 +1,45 @@
+{
+  "config_version": "ham10000-external-eval-v1",
+  "dataset": "HAM10000",
+  "dataset_version": "ISIC Archive collection 212 snapshot",
+  "source_endpoint": "https://api.isic-archive.com/api/v2/images/search/?collections=212",
+  "checkpoint": "outputs/vit_final_v1.pt",
+  "checkpoint_sha256": "601E57558F2968F46C2C43417F5C3139C09EDF6ABFA358EEBA759CAECED1639C",
+  "class_order": ["ACK", "BCC", "MEL", "NEV", "SCC", "SEK"],
+  "preprocessing": {
+    "color_mode": "RGB",
+    "resize": [224, 224],
+    "resize_interpolation": "torchvision Resize default",
+    "tensor_range_before_normalization": [0.0, 1.0],
+    "normalization_mean": [0.485, 0.456, 0.406],
+    "normalization_std": [0.229, 0.224, 0.225]
+  },
+  "label_mapping": {
+    "version": "ham10000-padufes-v1",
+    "source_label_field": "diagnosis_3",
+    "mapped_labels": {
+      "Basal cell carcinoma": "BCC",
+      "Melanoma, NOS": "MEL",
+      "Nevus": "NEV"
+    },
+    "unmapped_labels_remain_excluded_from_classification_metrics": true,
+    "predictions_in_unmapped_model_classes_count_as_incorrect": true
+  },
+  "evaluation": {
+    "batch_size": 32,
+    "random_seed": 20261124,
+    "confidence_level": 0.95,
+    "bootstrap_resamples": 2000,
+    "bootstrap_unit": "lesion_id",
+    "calibration_bins": 15,
+    "calibration_strategy": "equal-width top-label ECE",
+    "metric_population": "images with exact mapped diagnosis_3 in BCC, MEL, or NEV",
+    "cwf_evaluation": false
+  },
+  "duplicate_audit": {
+    "exact_duplicate_method": "SHA-256 of original bytes",
+    "near_duplicate_method": "64-bit difference hash",
+    "near_duplicate_hamming_distance_max": 4,
+    "near_duplicates_are_candidates_only": true
+  }
+}

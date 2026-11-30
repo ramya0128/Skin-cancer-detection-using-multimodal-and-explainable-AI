@@ -1,0 +1,5 @@
+"chat.agent.sandbox.fileSystem.userConfiguredPaths": {
+  "readwritePaths": [],
+  "readonlyPaths": ["D:\\vit_gpu_env"],
+  "deniedPaths": []
+}
