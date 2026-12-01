@@ -51,29 +51,58 @@ class ProbabilisticModel(Protocol):
     def predict_proba(self, frame: pd.DataFrame) -> np.ndarray: ...
 
 
+_ABSENT = "N/A"
+
+
 @dataclass(frozen=True)
 class ClinicalInputs:
-    grew: str
-    itch: str
-    changed: str
-    elevation: str
-    bleed: str
-    hurt: str
-    region: str
-    age: int
+    grew: str | None = _ABSENT
+    itch: str | None = _ABSENT
+    changed: str | None = _ABSENT
+    elevation: str | None = _ABSENT
+    bleed: str | None = _ABSENT
+    hurt: str | None = _ABSENT
+    region: str | None = _ABSENT
+    age: int | None = None
 
     def __post_init__(self) -> None:
         for field in _CATEGORICAL_FIELDS[:-1]:
-            if getattr(self, field) not in _BINARY_LEVELS:
-                raise ValueError(f"{field} must be True, False, or UNK")
-        if self.region not in _REGIONS:
-            raise ValueError(f"region must be one of the observed categories")
-        if type(self.age) is not int:
-            raise ValueError("age must be an integer")
+            value = getattr(self, field)
+            if value is None:
+                object.__setattr__(self, field, _ABSENT)
+            elif value not in _BINARY_LEVELS and value != _ABSENT:
+                raise ValueError(f"{field} must be True, False, UNK, or N/A")
+        if self.region is None:
+            object.__setattr__(self, "region", _ABSENT)
+        elif self.region not in _REGIONS and self.region != _ABSENT:
+            raise ValueError("region must be one of the observed categories or N/A")
+        if self.age is not None and type(self.age) is not int:
+            raise ValueError("age must be an integer or None")
+
+    def is_field_provided(self, field: str) -> bool:
+        value = getattr(self, field)
+        if field == "age":
+            return value is not None
+        return value is not None and value != _ABSENT
+
+    @property
+    def has_any_clinical(self) -> bool:
+        return any(self.is_field_provided(field) for field in (*_CATEGORICAL_FIELDS, "age"))
+
+    @property
+    def all_clinical_provided(self) -> bool:
+        return all(self.is_field_provided(field) for field in (*_CATEGORICAL_FIELDS, "age"))
+
+    def observed_group_mask(self, group_names: Sequence[str]) -> int:
+        mask = 0
+        for index, name in enumerate(group_names):
+            if self.is_field_provided(name):
+                mask |= 1 << index
+        return mask
 
     @property
     def age_out_of_range(self) -> bool:
-        return not 6 <= self.age <= 94
+        return self.age is not None and not 6 <= self.age <= 94
 
 
 @dataclass(frozen=True)
@@ -115,6 +144,13 @@ class CasePrediction:
     cwf_normalization_constant: float
 
 
+@dataclass(frozen=True)
+class ImageOnlyPrediction:
+    image_probabilities: np.ndarray
+    predicted_class_index: int
+    gradcam_map: np.ndarray
+
+
 def prepare_uploaded_image(image_bytes: bytes) -> torch.Tensor:
     if not isinstance(image_bytes, bytes):
         raise TypeError("image_bytes must be bytes")
@@ -140,13 +176,25 @@ def encode_clinical_inputs(
     if "age" not in saved_columns:
         raise ValueError("saved clinical schema must contain the age column")
 
-    values = {field: getattr(inputs, field) for field in _CATEGORICAL_FIELDS}
-    values["age"] = inputs.age
+    values: dict[str, object] = {}
+    for field in _CATEGORICAL_FIELDS:
+        val = getattr(inputs, field)
+        values[field] = None if val == _ABSENT else val
+    values["age"] = 0 if inputs.age is None else inputs.age
     encoded = pd.get_dummies(
         pd.DataFrame([values]),
         columns=list(_CATEGORICAL_FIELDS),
         dummy_na=True,
     )
+    if not inputs.is_field_provided("age"):
+        encoded["age"] = 0.0
+    else:
+        encoded["age"] = float(inputs.age)
+    for field in _CATEGORICAL_FIELDS:
+        if not inputs.is_field_provided(field):
+            nan_col = f"{field}_nan"
+            if nan_col in encoded.columns:
+                encoded[nan_col] = 0
     return encoded.reindex(columns=saved_columns, fill_value=0).astype(np.float32)
 
 
@@ -338,55 +386,74 @@ def predict_clinical(
         exact_group_shapley,
     )
 
+    if not inputs.has_any_clinical:
+        raise ValueError("at least one clinical parameter must be provided")
+
     encoded = encode_clinical_inputs(inputs, runtime.columns)
-    direct_probabilities = _validate_probability_matrix(
-        runtime.model.predict_proba(encoded),
-        expected_rows=1,
-    )[0]
     case = encoded.to_numpy(dtype=np.float32)[0]
     background = runtime.background.to_numpy(dtype=np.float32)
-    coalition_count = 1 << len(runtime.groups)
+    n_groups = len(runtime.groups)
+    observed_mask = inputs.observed_group_mask(list(runtime.groups))
+    coalition_count = 1 << n_groups
     rows_per_case = len(background)
+
+    unique_masks = sorted({coalition & observed_mask for coalition in range(coalition_count)})
     candidates = np.empty(
-        (coalition_count * rows_per_case, len(runtime.columns)),
+        (len(unique_masks) * rows_per_case, len(runtime.columns)),
         dtype=np.float32,
     )
-    for coalition in range(coalition_count):
-        start = coalition * rows_per_case
+    mask_to_slot = {mask: idx for idx, mask in enumerate(unique_masks)}
+    for slot, mask in enumerate(unique_masks):
+        start = slot * rows_per_case
         candidates[start:start + rows_per_case] = construct_coalition_batch(
             case,
             background,
             runtime.groups,
-            coalition,
+            mask,
         )
 
     predictions = _validate_probability_matrix(
         runtime.model.predict_proba(
             pd.DataFrame(candidates, columns=runtime.columns)
         ),
-        expected_rows=coalition_count * rows_per_case,
+        expected_rows=len(unique_masks) * rows_per_case,
     )
-    coalition_values = predictions.reshape(
-        coalition_count,
+    unique_values = predictions.reshape(
+        len(unique_masks),
         rows_per_case,
         len(runtime.class_names),
     ).mean(axis=1)
-    if not np.allclose(
-        coalition_values[-1],
-        direct_probabilities,
-        atol=1e-6,
-        rtol=0.0,
-    ):
-        raise ValueError("full-coalition predictions do not match direct XGBoost output")
+    coalition_values = np.stack(
+        [unique_values[mask_to_slot[coalition & observed_mask]] for coalition in range(coalition_count)],
+        axis=0,
+    )
+
+    if inputs.all_clinical_provided:
+        direct_probabilities = _validate_probability_matrix(
+            runtime.model.predict_proba(encoded),
+            expected_rows=1,
+        )[0]
+        if not np.allclose(
+            coalition_values[-1],
+            direct_probabilities,
+            atol=1e-6,
+            rtol=0.0,
+        ):
+            raise ValueError("full-coalition predictions do not match direct XGBoost output")
+    else:
+        direct_probabilities = _validate_probability_matrix(
+            coalition_values[observed_mask][None, :],
+            expected_rows=1,
+        )[0]
 
     contributions = exact_group_shapley(
         coalition_values,
-        n_groups=len(runtime.groups),
+        n_groups=n_groups,
     )
     target_class = int(np.argmax(direct_probabilities))
     efficiency_error = abs(
         float(contributions[:, target_class].sum())
-        - float(coalition_values[-1, target_class] - coalition_values[0, target_class])
+        - float(coalition_values[observed_mask, target_class] - coalition_values[0, target_class])
     )
     if efficiency_error > 1e-5:
         raise ValueError(
@@ -466,36 +533,84 @@ def load_case_runtime(
     )
 
 
-def predict_uploaded_case(
-    image: torch.Tensor,
-    inputs: ClinicalInputs,
-    runtime: CaseRuntime,
-) -> CasePrediction:
-    from experiments.phase_f.image_eval import (
-        _gradcam_maps,
-        _normalized_model_inputs,
-    )
-
+def _validate_image_tensor(image: torch.Tensor) -> None:
     if not isinstance(image, torch.Tensor):
         raise TypeError("image must be a prepared torch tensor")
     if image.shape != (1, 3, 224, 224):
         raise ValueError("image must contain one RGB 224x224 case")
 
-    clinical_prediction = predict_clinical(inputs, runtime.clinical)
+
+def _infer_image_branch(
+    image: torch.Tensor,
+    runtime: CaseRuntime,
+    is_v2: bool,
+) -> tuple[torch.Tensor, np.ndarray]:
+    from experiments.phase_f.image_eval import _normalized_model_inputs
+
+    _validate_image_tensor(image)
     normalized_image = _normalized_model_inputs(image, runtime.device)
     runtime.vit_model.eval()
     with torch.inference_mode():
-        logits = runtime.vit_model(normalized_image)
+        if is_v2:
+            views = [
+                normalized_image,
+                torch.flip(normalized_image, dims=[-1]),
+                torch.flip(normalized_image, dims=[-2]),
+                torch.flip(normalized_image, dims=[-1, -2]),
+            ]
+            probs_t = sum(torch.softmax(runtime.vit_model(v), dim=1) for v in views) / 4.0
+            probabilities = _validate_probability_matrix(probs_t.cpu().numpy(), expected_rows=1)[0]
+        else:
+            logits = runtime.vit_model(normalized_image)
+            if (
+                not isinstance(logits, torch.Tensor)
+                or logits.shape != (1, len(runtime.clinical.class_names))
+                or not torch.isfinite(logits).all()
+            ):
+                raise ValueError("ViT model must return one finite logit per saved class")
+            probabilities = _validate_probability_matrix(
+                torch.softmax(logits, dim=1).cpu().numpy(),
+                expected_rows=1,
+            )[0]
+    return normalized_image, probabilities
+
+
+def _compute_image_gradcam(
+    runtime: CaseRuntime,
+    normalized_image: torch.Tensor,
+    target_class: int,
+    is_v2: bool,
+) -> np.ndarray:
+    if is_v2:
+        return _convnext_gradcam_map(runtime.vit_model, normalized_image, target_class)
+
+    from experiments.phase_f.image_eval import _gradcam_maps
+
+    gradcam = np.asarray(
+        _gradcam_maps(
+            runtime.vit_model,
+            normalized_image,
+            np.asarray([target_class], dtype=np.int64),
+        ),
+        dtype=np.float32,
+    )
     if (
-        not isinstance(logits, torch.Tensor)
-        or logits.shape != (1, len(runtime.clinical.class_names))
-        or not torch.isfinite(logits).all()
+        gradcam.shape != (1, 14, 14)
+        or not np.isfinite(gradcam).all()
+        or np.any((gradcam < 0) | (gradcam > 1))
     ):
-        raise ValueError("ViT model must return one finite logit per saved class")
-    vit_probabilities = _validate_probability_matrix(
-        torch.softmax(logits, dim=1).cpu().numpy(),
-        expected_rows=1,
-    )[0]
+        raise ValueError("ViT Grad-CAM must return one finite normalized 14x14 map")
+    return gradcam[0]
+
+
+def predict_uploaded_case(
+    image: torch.Tensor,
+    inputs: ClinicalInputs,
+    runtime: CaseRuntime,
+) -> CasePrediction:
+    _validate_image_tensor(image)
+    clinical_prediction = predict_clinical(inputs, runtime.clinical)
+    normalized_image, vit_probabilities = _infer_image_branch(image, runtime, is_v2=False)
     cwf_probabilities = fuse_cwf(
         clinical_prediction.probabilities,
         vit_probabilities,
@@ -508,20 +623,7 @@ def predict_uploaded_case(
         ).sum()
     )
     cwf_class_index = int(np.argmax(cwf_probabilities))
-    gradcam = np.asarray(
-        _gradcam_maps(
-            runtime.vit_model,
-            normalized_image,
-            np.asarray([cwf_class_index], dtype=np.int64),
-        ),
-        dtype=np.float32,
-    )
-    if (
-        gradcam.shape != (1, 14, 14)
-        or not np.isfinite(gradcam).all()
-        or np.any((gradcam < 0) | (gradcam > 1))
-    ):
-        raise ValueError("ViT Grad-CAM must return one finite normalized 14x14 map")
+    gradcam_map = _compute_image_gradcam(runtime, normalized_image, cwf_class_index, is_v2=False)
     xgb_weight = float(runtime.xgb_weights[cwf_class_index])
     return CasePrediction(
         clinical=clinical_prediction,
@@ -529,7 +631,7 @@ def predict_uploaded_case(
         vit_predicted_class_index=int(np.argmax(vit_probabilities)),
         cwf_probabilities=cwf_probabilities,
         cwf_predicted_class_index=cwf_class_index,
-        gradcam_map=gradcam[0],
+        gradcam_map=gradcam_map,
         xgb_weight=xgb_weight,
         xgb_weighted_term=float(
             xgb_weight * clinical_prediction.probabilities[cwf_class_index]
@@ -607,29 +709,15 @@ def predict_uploaded_case_v2(
     inputs: ClinicalInputs,
     runtime: CaseRuntime,
 ) -> CasePrediction:
-    from experiments.phase_f.image_eval import _normalized_model_inputs
-
-    if not isinstance(image, torch.Tensor) or image.shape != (1, 3, 224, 224):
-        raise ValueError("image must contain one RGB 224x224 case")
-
+    _validate_image_tensor(image)
     clinical_prediction = predict_clinical(inputs, runtime.clinical)
-    norm_img = _normalized_model_inputs(image, runtime.device)
-    runtime.vit_model.eval()
-    with torch.inference_mode():
-        views = [
-            norm_img,
-            torch.flip(norm_img, dims=[-1]),
-            torch.flip(norm_img, dims=[-2]),
-            torch.flip(norm_img, dims=[-1, -2]),
-        ]
-        probs_t = sum(torch.softmax(runtime.vit_model(v), dim=1) for v in views) / 4.0
-    img_probs = _validate_probability_matrix(probs_t.cpu().numpy(), expected_rows=1)[0]
+    norm_img, img_probs = _infer_image_branch(image, runtime, is_v2=True)
     cwf_probs = fuse_cwf(clinical_prediction.probabilities, img_probs, runtime.xgb_weights)
     cwf_norm = float(
         (runtime.xgb_weights * clinical_prediction.probabilities + (1.0 - runtime.xgb_weights) * img_probs).sum()
     )
     cwf_idx = int(np.argmax(cwf_probs))
-    gradcam = _convnext_gradcam_map(runtime.vit_model, norm_img, cwf_idx)
+    gradcam = _compute_image_gradcam(runtime, norm_img, cwf_idx, is_v2=True)
     xgb_w = float(runtime.xgb_weights[cwf_idx])
     return CasePrediction(
         clinical=clinical_prediction,
@@ -642,4 +730,20 @@ def predict_uploaded_case_v2(
         xgb_weighted_term=float(xgb_w * clinical_prediction.probabilities[cwf_idx]),
         vit_weighted_term=float((1.0 - xgb_w) * img_probs[cwf_idx]),
         cwf_normalization_constant=cwf_norm,
+    )
+
+
+def predict_image_only(
+    image: torch.Tensor,
+    runtime: CaseRuntime,
+    is_v2: bool = False,
+) -> ImageOnlyPrediction:
+    """Run image-only prediction and Grad-CAM without invoking clinical/CWF branches."""
+    norm_img, img_probs = _infer_image_branch(image, runtime, is_v2=is_v2)
+    pred_idx = int(np.argmax(img_probs))
+    gradcam = _compute_image_gradcam(runtime, norm_img, pred_idx, is_v2=is_v2)
+    return ImageOnlyPrediction(
+        image_probabilities=img_probs,
+        predicted_class_index=pred_idx,
+        gradcam_map=gradcam,
     )

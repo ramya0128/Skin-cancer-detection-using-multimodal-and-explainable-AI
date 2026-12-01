@@ -27,8 +27,14 @@ from research_demo.inference import (
     CasePrediction,
     CaseRuntime,
     ClinicalInputs,
+    ClinicalPrediction,
+    ClinicalRuntime,
+    ImageOnlyPrediction,
     load_case_runtime,
     load_case_runtime_v2,
+    load_clinical_runtime,
+    predict_clinical,
+    predict_image_only,
     predict_uploaded_case,
     predict_uploaded_case_v2,
     prepare_uploaded_image,
@@ -106,6 +112,32 @@ def load_json(path_string: str, modified_ns: int) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ValueError(f"Expected a JSON object in {path}")
     return value
+
+
+def _clinical_runtime_signature() -> tuple[Path, tuple[tuple[str, int], ...]]:
+    metadata_path = DEFAULT_METADATA_PATH
+    artifact_paths = (
+        metadata_path,
+        OUTPUTS / "xgb_final_v1.joblib",
+        OUTPUTS / "split_v1.json",
+        OUTPUTS / "treeshap_v1.npz",
+    )
+    signature = []
+    for path in artifact_paths:
+        if not path.is_file():
+            raise FileNotFoundError(f"Required clinical inference artifact is missing: {path}")
+        signature.append((str(path.resolve()), path.stat().st_mtime_ns))
+    return metadata_path, tuple(signature)
+
+
+@st.cache_resource(show_spinner="Loading the saved XGBoost clinical model...")
+def _cached_clinical_runtime(
+    project_root: str,
+    metadata_path: str,
+    artifact_signature: tuple[tuple[str, int], ...],
+) -> ClinicalRuntime:
+    del artifact_signature
+    return load_clinical_runtime(Path(project_root), Path(metadata_path))
 
 
 def _case_runtime_signature() -> tuple[Path, tuple[tuple[str, int], ...]]:
@@ -1158,14 +1190,14 @@ def _render_case_prediction(
         if len(feature_names) != len(prediction.clinical.grouped_shapley_values):
             raise ValueError("clinical explanation feature names do not match its values")
         submitted_values = {
-            "grew": inputs.grew,
-            "itch": inputs.itch,
-            "changed": inputs.changed,
-            "elevation": inputs.elevation,
-            "bleed": inputs.bleed,
-            "hurt": inputs.hurt,
-            "region": inputs.region,
-            "age": inputs.age,
+            "grew": inputs.grew if inputs.is_field_provided("grew") else "N/A (background-marginalized)",
+            "itch": inputs.itch if inputs.is_field_provided("itch") else "N/A (background-marginalized)",
+            "changed": inputs.changed if inputs.is_field_provided("changed") else "N/A (background-marginalized)",
+            "elevation": inputs.elevation if inputs.is_field_provided("elevation") else "N/A (background-marginalized)",
+            "bleed": inputs.bleed if inputs.is_field_provided("bleed") else "N/A (background-marginalized)",
+            "hurt": inputs.hurt if inputs.is_field_provided("hurt") else "N/A (background-marginalized)",
+            "region": inputs.region if inputs.is_field_provided("region") else "N/A (background-marginalized)",
+            "age": str(inputs.age) if inputs.is_field_provided("age") else "N/A (background-marginalized)",
         }
         explanation_table = pd.DataFrame(
             {
@@ -1234,11 +1266,163 @@ def _render_case_prediction(
     )
 
 
+def _render_image_only_prediction(
+    prediction: ImageOnlyPrediction,
+    image_rgb: np.ndarray,
+    class_names: tuple[str, ...],
+    model_label: str,
+) -> None:
+    pred_index = prediction.predicted_class_index
+    st.divider()
+    st.markdown("## Latest submitted case (Image-only)")
+    st.caption(
+        "Single-case image-only output. Clinical details were marked N/A, so XGBoost and CWF fusion were omitted."
+    )
+    prediction_columns = st.columns(3)
+    prediction_columns[0].metric(
+        "Image-only prediction",
+        class_names[pred_index],
+        help=f"Model probability: {prediction.image_probabilities[pred_index]:.1%}",
+    )
+    prediction_columns[0].caption(
+        f"{model_label} · Model probability: {prediction.image_probabilities[pred_index]:.1%}"
+    )
+    prediction_columns[1].metric("XGBoost clinical branch", "N/A")
+    prediction_columns[1].caption("Clinical details omitted (image-only mode)")
+    prediction_columns[2].metric("CWF fused prediction", "N/A")
+    prediction_columns[2].caption("Skipped without clinical inputs")
+
+    st.markdown("### Six-class image model probabilities")
+    probability_table = pd.DataFrame(
+        {
+            "Class": class_names,
+            "Image branch": prediction.image_probabilities,
+        }
+    )
+    st.dataframe(
+        probability_table.style.format({"Image branch": "{:.1%}"}),
+        hide_index=True,
+        width="stretch",
+    )
+    st.caption(
+        "These are model probability outputs for this submitted image, not validated clinical confidence."
+    )
+
+    st.markdown("### Image explanation · Grad-CAM")
+    fig, axis = plt.subplots(figsize=(6, 5))
+    axis.imshow(image_rgb)
+    axis.imshow(
+        prediction.gradcam_map,
+        cmap="magma",
+        alpha=0.43,
+        interpolation="bilinear",
+    )
+    axis.axis("off")
+    axis.set_title(f"Grad-CAM target: Image predicted class {class_names[pred_index]}")
+    st.pyplot(fig)
+    plt.close(fig)
+    st.caption(
+        f"Grad-CAM highlights image regions driving the image branch's prediction "
+        f"({class_names[pred_index]})."
+    )
+
+    st.markdown("#### Cohort-level context — separate from this upload")
+    st.info(
+        "Per-upload accuracy or F1 is not available without verified ground truth. "
+        "Saved real-data cohort metrics are on **Real-data results** and do not measure this case."
+    )
+    st.caption(
+        "The uploaded image is held only in this Streamlit session; the dashboard does not save it."
+    )
+
+
+def _render_clinical_only_prediction(
+    prediction: ClinicalPrediction,
+    inputs: ClinicalInputs,
+    class_names: tuple[str, ...],
+    feature_names: tuple[str, ...],
+) -> None:
+    xgb_index = prediction.predicted_class_index
+    st.divider()
+    st.markdown("## Latest submitted case (Text / Clinical-only)")
+    st.caption(
+        "Single-case clinical-only output. No image was uploaded, so the image model and CWF fusion were omitted."
+    )
+    prediction_columns = st.columns(3)
+    prediction_columns[0].metric(
+        "Clinical-only prediction",
+        class_names[xgb_index],
+        help=f"Model probability: {prediction.probabilities[xgb_index]:.1%}",
+    )
+    prediction_columns[0].caption(
+        f"XGBoost clinical branch · Model probability: {prediction.probabilities[xgb_index]:.1%}"
+    )
+    prediction_columns[1].metric("Image branch", "N/A")
+    prediction_columns[1].caption("No lesion image uploaded")
+    prediction_columns[2].metric("CWF fused prediction", "N/A")
+    prediction_columns[2].caption("Skipped without lesion image")
+
+    st.markdown("### Six-class clinical model probabilities")
+    probability_table = pd.DataFrame(
+        {
+            "Class": class_names,
+            "XGBoost clinical": prediction.probabilities,
+        }
+    )
+    st.dataframe(
+        probability_table.style.format({"XGBoost clinical": "{:.1%}"}),
+        hide_index=True,
+        width="stretch",
+    )
+    st.caption(
+        "These are model probability outputs for the provided clinical parameters (any N/A parameters are marginalized over the training background), not validated clinical confidence."
+    )
+
+    st.markdown("### XGBoost clinical explanation · grouped probability-SHAP")
+    if len(feature_names) != len(prediction.grouped_shapley_values):
+        raise ValueError("clinical explanation feature names do not match its values")
+    submitted_values = {
+        "grew": inputs.grew if inputs.is_field_provided("grew") else "N/A (background-marginalized)",
+        "itch": inputs.itch if inputs.is_field_provided("itch") else "N/A (background-marginalized)",
+        "changed": inputs.changed if inputs.is_field_provided("changed") else "N/A (background-marginalized)",
+        "elevation": inputs.elevation if inputs.is_field_provided("elevation") else "N/A (background-marginalized)",
+        "bleed": inputs.bleed if inputs.is_field_provided("bleed") else "N/A (background-marginalized)",
+        "hurt": inputs.hurt if inputs.is_field_provided("hurt") else "N/A (background-marginalized)",
+        "region": inputs.region if inputs.is_field_provided("region") else "N/A (background-marginalized)",
+        "age": str(inputs.age) if inputs.is_field_provided("age") else "N/A (background-marginalized)",
+    }
+    explanation_table = pd.DataFrame(
+        {
+            "Clinical variable": [name.replace("_", " ").title() for name in feature_names],
+            "Submitted value": [submitted_values[name] for name in feature_names],
+            "Grouped probability contribution": prediction.grouped_shapley_values,
+        }
+    )
+    st.dataframe(
+        explanation_table.style.format({"Grouped probability contribution": "{:+.4f}"}),
+        hide_index=True,
+        width="stretch",
+    )
+    st.caption(
+        f"These eight grouped Shapley values explain the XGBoost branch's predicted class "
+        f"{class_names[xgb_index]}. Parameters set to N/A have 0.0000 attribution."
+    )
+
+    st.markdown("#### Cohort-level context — separate from this upload")
+    st.info(
+        "Per-upload accuracy or F1 is not available without verified ground truth. "
+        "Saved real-data cohort metrics are on **Real-data results** and do not measure this case."
+    )
+    st.caption(
+        "The clinical inputs are held only in this Streamlit session; the dashboard does not save them."
+    )
+
+
 def render_upload_case() -> None:
     _section_header(
         "05 · Single-case inference",
-        "Upload a lesion image and clinical details",
-        "Run the existing saved ViT and XGBoost models, then inspect their separate explanations and CWF fusion.",
+        "Upload a lesion image and/or clinical details",
+        "Image + all clinical N/A runs image-only · Image + any clinical parameter runs CWF fusion · Clinical only (no image) runs XGBoost text-only.",
     )
     st.warning(
         "Research demonstration only—not a diagnosis or clinical decision-support tool. "
@@ -1261,19 +1445,22 @@ def render_upload_case() -> None:
                 type=["png", "jpg", "jpeg"],
                 key="upload_case_image",
             )
+            st.caption("Leave empty for clinical/text-only prediction.")
         with clinical_column:
+            st.caption("Leave any unknown field as **N/A**. Leave all clinical fields as **N/A** for pure image-only prediction; fill one or more for multimodal CWF fusion.")
             first_row = st.columns(3)
-            grew = first_row[0].selectbox("Grew", ["UNK", "True", "False"])
-            itch = first_row[1].selectbox("Itches", ["UNK", "True", "False"])
-            changed = first_row[2].selectbox("Changed", ["UNK", "True", "False"])
+            grew = first_row[0].selectbox("Grew", ["N/A", "True", "False", "UNK"])
+            itch = first_row[1].selectbox("Itches", ["N/A", "True", "False", "UNK"])
+            changed = first_row[2].selectbox("Changed", ["N/A", "True", "False", "UNK"])
             second_row = st.columns(3)
-            elevation = second_row[0].selectbox("Elevated", ["UNK", "True", "False"])
-            bleed = second_row[1].selectbox("Bleeds", ["UNK", "True", "False"])
-            hurt = second_row[2].selectbox("Hurts", ["UNK", "True", "False"])
+            elevation = second_row[0].selectbox("Elevated", ["N/A", "True", "False", "UNK"])
+            bleed = second_row[1].selectbox("Bleeds", ["N/A", "True", "False", "UNK"])
+            hurt = second_row[2].selectbox("Hurts", ["N/A", "True", "False", "UNK"])
             last_row = st.columns(2)
             region = last_row[0].selectbox(
                 "Body region",
                 [
+                    "N/A",
                     "ABDOMEN",
                     "ARM",
                     "BACK",
@@ -1294,9 +1481,10 @@ def render_upload_case() -> None:
                 "Age (years)",
                 min_value=0,
                 max_value=120,
-                value=45,
+                value=None,
                 step=1,
-                help="Values outside the observed 6–94 year range are flagged, not clamped.",
+                placeholder="N/A",
+                help="Leave blank (N/A) if unknown. Values outside the observed 6–94 year range are flagged, not clamped.",
             )
         submitted = st.form_submit_button("Predict and explain", type="primary")
 
@@ -1307,56 +1495,68 @@ def render_upload_case() -> None:
             "upload_case_inputs",
             "upload_case_classes",
             "upload_case_features",
+            "upload_case_model_label",
         ):
             st.session_state.pop(key, None)
-        if uploaded_image is None:
-            st.error("Choose a PNG or JPEG image before requesting a prediction.")
-        else:
-            try:
-                case_inputs = ClinicalInputs(
-                    grew=grew,
-                    itch=itch,
-                    changed=changed,
-                    elevation=elevation,
-                    bleed=bleed,
-                    hurt=hurt,
-                    region=region,
-                    age=int(age),
+
+        try:
+            case_inputs = ClinicalInputs(
+                grew=grew,
+                itch=itch,
+                changed=changed,
+                elevation=elevation,
+                bleed=bleed,
+                hurt=hurt,
+                region=region,
+                age=int(age) if age is not None else None,
+            )
+            has_image = uploaded_image is not None
+            has_clinical = case_inputs.has_any_clinical
+
+            if not has_image and not has_clinical:
+                st.error(
+                    "Choose a PNG or JPEG image or enter at least one clinical parameter before requesting a prediction."
                 )
+            elif has_image and not has_clinical:
                 image_tensor = prepare_uploaded_image(uploaded_image.getvalue())
                 metadata_path, signature = _case_runtime_signature()
-                runtime = _cached_case_runtime(
-                    str(PROJECT_ROOT),
-                    str(metadata_path),
-                    signature,
+                is_v2 = model_choice.startswith("v2")
+                runtime = (
+                    _cached_case_runtime_v2(str(PROJECT_ROOT), str(metadata_path), signature)
+                    if is_v2
+                    else _cached_case_runtime(str(PROJECT_ROOT), str(metadata_path), signature)
                 )
-                prediction = predict_uploaded_case(
-                    image_tensor,
-                    case_inputs,
-                    runtime,
+                prediction = predict_image_only(image_tensor, runtime, is_v2=is_v2)
+                image_rgb = (
+                    image_tensor[0]
+                    .permute(1, 2, 0)
+                    .mul(255.0)
+                    .round()
+                    .to(torch.uint8)
+                    .cpu()
+                    .numpy()
                 )
-                if model_choice.startswith("v2"):
-                    runtime = _cached_case_runtime_v2(
-                        str(PROJECT_ROOT),
-                        str(metadata_path),
-                        signature,
-                    )
-                    prediction = predict_uploaded_case_v2(
-                        image_tensor,
-                        case_inputs,
-                        runtime,
-                    )
-                else:
-                    runtime = _cached_case_runtime(
-                        str(PROJECT_ROOT),
-                        str(metadata_path),
-                        signature,
-                    )
-                    prediction = predict_uploaded_case(
-                        image_tensor,
-                        case_inputs,
-                        runtime,
-                    )
+                st.session_state["upload_case_result"] = prediction
+                st.session_state["upload_case_rgb"] = image_rgb
+                st.session_state["upload_case_inputs"] = None
+                st.session_state["upload_case_classes"] = runtime.clinical.class_names
+                st.session_state["upload_case_features"] = tuple(runtime.clinical.groups)
+                st.session_state["upload_case_model_label"] = model_choice
+                st.success("Image-only prediction and Grad-CAM explanation are ready.")
+            elif has_image and has_clinical:
+                image_tensor = prepare_uploaded_image(uploaded_image.getvalue())
+                metadata_path, signature = _case_runtime_signature()
+                is_v2 = model_choice.startswith("v2")
+                runtime = (
+                    _cached_case_runtime_v2(str(PROJECT_ROOT), str(metadata_path), signature)
+                    if is_v2
+                    else _cached_case_runtime(str(PROJECT_ROOT), str(metadata_path), signature)
+                )
+                prediction = (
+                    predict_uploaded_case_v2(image_tensor, case_inputs, runtime)
+                    if is_v2
+                    else predict_uploaded_case(image_tensor, case_inputs, runtime)
+                )
                 image_rgb = (
                     image_tensor[0]
                     .permute(1, 2, 0)
@@ -1371,13 +1571,32 @@ def render_upload_case() -> None:
                 st.session_state["upload_case_inputs"] = case_inputs
                 st.session_state["upload_case_classes"] = runtime.clinical.class_names
                 st.session_state["upload_case_features"] = tuple(runtime.clinical.groups)
+                st.session_state["upload_case_model_label"] = model_choice
                 if case_inputs.age_out_of_range:
                     st.warning(
                         "This age is outside the 6–94 year training range; it was not clamped."
                     )
-                st.success("Prediction and branch explanations are ready for this submitted case.")
-            except (FileNotFoundError, OSError, RuntimeError, TypeError, ValueError) as error:
-                st.error(f"Could not predict this uploaded case: {error}")
+                st.success("Multimodal CWF fusion prediction and branch explanations are ready.")
+            else:
+                metadata_path, signature = _clinical_runtime_signature()
+                clinical_runtime = _cached_clinical_runtime(
+                    str(PROJECT_ROOT),
+                    str(metadata_path),
+                    signature,
+                )
+                clinical_prediction = predict_clinical(case_inputs, clinical_runtime)
+                st.session_state["upload_case_result"] = clinical_prediction
+                st.session_state["upload_case_rgb"] = None
+                st.session_state["upload_case_inputs"] = case_inputs
+                st.session_state["upload_case_classes"] = clinical_runtime.class_names
+                st.session_state["upload_case_features"] = tuple(clinical_runtime.groups)
+                if case_inputs.age_out_of_range:
+                    st.warning(
+                        "This age is outside the 6–94 year training range; it was not clamped."
+                    )
+                st.success("Clinical/text-only prediction and grouped probability-SHAP explanation are ready.")
+        except (FileNotFoundError, OSError, RuntimeError, TypeError, ValueError) as error:
+            st.error(f"Could not predict this submitted case: {error}")
 
     if "upload_case_result" in st.session_state:
         if st.button("Clear submitted case", key="clear_upload_case"):
@@ -1387,16 +1606,33 @@ def render_upload_case() -> None:
                 "upload_case_inputs",
                 "upload_case_classes",
                 "upload_case_features",
+                "upload_case_model_label",
             ):
                 st.session_state.pop(key, None)
             st.rerun()
-        _render_case_prediction(
-            st.session_state["upload_case_result"],
-            st.session_state["upload_case_rgb"],
-            st.session_state["upload_case_inputs"],
-            st.session_state["upload_case_classes"],
-            st.session_state["upload_case_features"],
-        )
+        stored_result = st.session_state["upload_case_result"]
+        if isinstance(stored_result, ImageOnlyPrediction):
+            _render_image_only_prediction(
+                stored_result,
+                st.session_state["upload_case_rgb"],
+                st.session_state["upload_case_classes"],
+                st.session_state.get("upload_case_model_label", "Image branch"),
+            )
+        elif isinstance(stored_result, ClinicalPrediction):
+            _render_clinical_only_prediction(
+                stored_result,
+                st.session_state["upload_case_inputs"],
+                st.session_state["upload_case_classes"],
+                st.session_state["upload_case_features"],
+            )
+        else:
+            _render_case_prediction(
+                stored_result,
+                st.session_state["upload_case_rgb"],
+                st.session_state["upload_case_inputs"],
+                st.session_state["upload_case_classes"],
+                st.session_state["upload_case_features"],
+            )
 
 
 def main() -> None:
@@ -1437,11 +1673,9 @@ def main() -> None:
         "Navigate",
         [
             "Overview",
-            "Upload case",
             "Real-data results",
             "Explainability gallery",
             "Upload case",
-            "Synthetic benchmark",
             "External evaluation",
             "Robustness laboratory",
             "Synthetic benchmark",
@@ -1452,28 +1686,22 @@ def main() -> None:
     )
     st.sidebar.divider()
     st.sidebar.caption("Local only · saved models · ephemeral upload inference")
-    st.sidebar.caption("Local only · saved models · not a diagnostic tool")
 
     if page == "Overview":
         render_overview()
-    elif page == "Upload case":
-        render_upload_case()
     elif page == "Real-data results":
         render_real_results()
     elif page == "Explainability gallery":
         render_explanation_gallery()
     elif page == "Upload case":
         render_upload_case()
-    elif page == "Synthetic benchmark":
-        render_synthetic_status()
     elif page == "External evaluation":
         render_external_eval()
     elif page == "Robustness laboratory":
         render_robustness_lab()
-    elif page == "Research reporting":
     elif page == "Synthetic benchmark":
         render_synthetic_status()
-    else:
+    elif page == "Research reporting":
         render_research_reporting()
     else:
         render_limitations()

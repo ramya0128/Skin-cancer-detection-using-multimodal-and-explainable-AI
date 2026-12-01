@@ -19,10 +19,12 @@ from research_demo.inference import (
     CasePrediction,
     CaseRuntime,
     ClinicalInputs,
+    ImageOnlyPrediction,
     encode_clinical_inputs,
     fuse_cwf,
     load_case_runtime,
     load_clinical_runtime,
+    predict_image_only,
     prepare_uploaded_image,
     predict_clinical,
     predict_uploaded_case,
@@ -588,6 +590,57 @@ class CaseRuntimeTests(unittest.TestCase):
                     clinical_inputs(),
                     invalid_vit_runtime,
                 )
+
+    def test_predict_image_only_skips_clinical_and_targets_image_class(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            metadata_path = create_clinical_project(root)
+            runtime = self._load_fake_runtime(root, metadata_path)
+            broken_clinical = replace(
+                runtime.clinical,
+                model=InvalidProbabilityClassifier(),
+            )
+            image_only_runtime = replace(runtime, clinical=broken_clinical)
+            image = prepare_uploaded_image(image_bytes("PNG"))
+
+            result = predict_image_only(image, image_only_runtime, is_v2=False)
+            self.assertIsInstance(result, ImageOnlyPrediction)
+            self.assertEqual(result.image_probabilities.shape, (6,))
+            self.assertAlmostEqual(float(result.image_probabilities.sum()), 1.0, places=6)
+            self.assertEqual(
+                result.predicted_class_index,
+                int(np.argmax(result.image_probabilities)),
+            )
+            self.assertEqual(result.gradcam_map.shape, (14, 14))
+            self.assertTrue(np.isfinite(result.gradcam_map).all())
+
+    def test_partial_na_clinical_only_and_all_na_rejection(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            metadata_path = create_clinical_project(root)
+            runtime = self._load_fake_runtime(root, metadata_path)
+
+            all_na = ClinicalInputs()
+            self.assertFalse(all_na.has_any_clinical)
+            with self.assertRaises(ValueError):
+                predict_clinical(all_na, runtime.clinical)
+
+            partial = ClinicalInputs(grew="True")
+            self.assertTrue(partial.has_any_clinical)
+            self.assertFalse(partial.all_clinical_provided)
+            clinical_pred = predict_clinical(partial, runtime.clinical)
+            self.assertEqual(clinical_pred.probabilities.shape, (6,))
+            self.assertAlmostEqual(float(clinical_pred.probabilities.sum()), 1.0, places=6)
+            for idx, name in enumerate(runtime.clinical.groups):
+                if name != "grew":
+                    self.assertAlmostEqual(float(clinical_pred.grouped_shapley_values[idx]), 0.0, places=7)
+
+            fused = predict_uploaded_case(
+                prepare_uploaded_image(image_bytes("PNG")),
+                partial,
+                runtime,
+            )
+            self.assertAlmostEqual(float(fused.cwf_probabilities.sum()), 1.0, places=6)
 
 
 if __name__ == "__main__":
