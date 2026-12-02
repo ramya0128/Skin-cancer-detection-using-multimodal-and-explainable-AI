@@ -948,6 +948,34 @@ def render_external_eval() -> None:
     c4.metric("Macro AUROC", f"{m['macro_auroc']:.4f}")
     st.caption(f"Checkpoint SHA-256: `{data['checkpoint_sha256']}` · CWF fusion evaluated: `{data['cwf_evaluated']}`")
 
+    v2_summary_path = OUTPUTS / "real_data_v2" / "v2_summary.json"
+    if v2_summary_path.is_file():
+        v2_ham = json.loads(v2_summary_path.read_text(encoding="utf-8")).get("ham10000_convnext_v2")
+        if v2_ham:
+            st.markdown("#### `v1` vs `v2` on HAM10000 (`9,664` mapped images)")
+            st.dataframe(
+                pd.DataFrame(
+                    [
+                        {
+                            "Model": "v1 · ViT-B/16 (baseline)",
+                            "Accuracy": m["accuracy"],
+                            "Macro-F1": m["macro_f1"],
+                            "Macro AUROC": m["macro_auroc"],
+                            "NLL": m["negative_log_likelihood"],
+                        },
+                        {
+                            "Model": "v2 · ConvNeXt-Small + TTA",
+                            "Accuracy": v2_ham["accuracy"],
+                            "Macro-F1": v2_ham["macro_f1"],
+                            "Macro AUROC": v2_ham["macro_auroc"],
+                            "NLL": v2_ham["nll"],
+                        },
+                    ]
+                ),
+                hide_index=True,
+                width="stretch",
+            )
+
     fig_cm = PROJECT_ROOT / "outputs" / "external_eval" / "ham10000" / "figures" / "ham10000_confusion_matrix.png"
     fig_dist = PROJECT_ROOT / "outputs" / "external_eval" / "ham10000" / "figures" / "ham10000_class_distribution.png"
     col_a, col_b = st.columns(2)
@@ -974,16 +1002,20 @@ def render_robustness_lab() -> None:
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Originals", f"{rob_data['originals_count']}")
     c2.metric("Tampered images", f"{rob_data['tampered_count']:,}")
-    c3.metric("Clean accuracy", f"{base['accuracy']:.4f}")
-    c4.metric("Clean NLL", f"{base['nll']:.4f}")
+    c3.metric("v1 Clean accuracy", f"{base['accuracy']:.4f}")
+    c4.metric("v1 Clean NLL", f"{base['nll']:.4f}")
 
-    metrics_csv = rob_dir / "metrics_by_manipulation.csv"
-    if metrics_csv.is_file():
-        st.markdown("#### Classifier robustness by manipulation and severity")
-        st.dataframe(pd.read_csv(metrics_csv), hide_index=True, width="stretch")
-    sum_png = rob_dir / "robustness_summary.png"
-    if sum_png.is_file():
-        st.image(str(sum_png), caption="Frozen ViT accuracy and prediction consistency across manipulations", width="stretch")
+    v2_summary_path = OUTPUTS / "real_data_v2" / "v2_summary.json"
+    if v2_summary_path.is_file():
+        v2_rob = json.loads(v2_summary_path.read_text(encoding="utf-8")).get("robustness_convnext_v2", {})
+        if v2_rob:
+            st.divider()
+            st.markdown("#### `v2` ConvNeXt-Small robustness summary")
+            r1, r2, r3, r4 = st.columns(4)
+            r1.metric("v2 Clean accuracy", f"{v2_rob['clean_180']['accuracy']:.4f}")
+            r2.metric("v2 Clean NLL", f"{v2_rob['clean_180']['nll']:.4f}")
+            r3.metric("v2 Severe occlusion acc", f"{v2_rob['occlusion_severe_180']['accuracy']:.4f}")
+            r4.metric("v2 Severe occlusion NLL", f"{v2_rob['occlusion_severe_180']['nll']:.4f}")
 
     tamper_json = rob_dir / "tamper_detection" / "tamper_metrics.json"
     if tamper_json.is_file():
@@ -995,15 +1027,6 @@ def render_robustness_lab() -> None:
         t2.metric("Binary AUROC", f"{tm['binary_detection_auroc']:.4f}")
         t3.metric("Occlusion mean IoU", f"{tm['occlusion_mean_iou']:.4f}")
         t4.metric("Occlusion mean Dice", f"{tm['occlusion_mean_dice']:.4f}")
-
-    exp_csv = rob_dir / "explanations" / "explanation_stability_summary.csv"
-    exp_png = rob_dir / "explanations" / "tampered_explanations_grid.png"
-    if exp_csv.is_file():
-        st.divider()
-        st.markdown("#### Explanation stability (original vs. tampered)")
-        st.dataframe(pd.read_csv(exp_csv), hide_index=True, width="stretch")
-    if exp_png.is_file():
-        st.image(str(exp_png), caption="Sample tampered image and 4 explanation maps", width="stretch")
 
 
 def render_research_reporting() -> None:
@@ -1104,6 +1127,11 @@ def _render_case_prediction(
     cwf_index = prediction.cwf_predicted_class_index
     vit_index = prediction.vit_predicted_class_index
     xgb_index = prediction.clinical.predicted_class_index
+    model_label = str(st.session_state.get("upload_case_model_label", ""))
+    is_v2 = model_label.startswith("v2")
+    img_short = "ConvNeXt" if is_v2 else "ViT"
+    img_branch_title = f"{img_short} image branch ({'v2' if is_v2 else 'v1'})"
+    img_col_name = f"{img_short} image ({'v2' if is_v2 else 'v1'})"
     st.divider()
     st.markdown("## Latest submitted case")
     st.caption(
@@ -1128,7 +1156,7 @@ def _render_case_prediction(
         f"Model probability: {prediction.clinical.probabilities[xgb_index]:.1%}"
     )
     prediction_columns[2].metric(
-        "ViT image branch",
+        img_branch_title,
         class_names[vit_index],
         help=f"Model probability: {prediction.vit_probabilities[vit_index]:.1%}",
     )
@@ -1142,7 +1170,7 @@ def _render_case_prediction(
             "Class": class_names,
             "CWF fused": prediction.cwf_probabilities,
             "XGBoost clinical": prediction.clinical.probabilities,
-            "ViT image": prediction.vit_probabilities,
+            img_col_name: prediction.vit_probabilities,
         }
     )
     st.dataframe(
@@ -1150,7 +1178,7 @@ def _render_case_prediction(
             {
                 "CWF fused": "{:.1%}",
                 "XGBoost clinical": "{:.1%}",
-                "ViT image": "{:.1%}",
+                img_col_name: "{:.1%}",
             }
         ),
         hide_index=True,
@@ -1163,7 +1191,7 @@ def _render_case_prediction(
     st.markdown("### Explanations — keep the model branches distinct")
     image_column, clinical_column = st.columns(2, gap="large")
     with image_column:
-        st.markdown("#### ViT image explanation · Grad-CAM")
+        st.markdown(f"#### {img_short} image explanation · Grad-CAM")
         fig, axis = plt.subplots(figsize=(6, 5))
         axis.imshow(image_rgb)
         axis.imshow(
@@ -1177,8 +1205,8 @@ def _render_case_prediction(
         st.pyplot(fig)
         plt.close(fig)
         st.caption(
-            f"Grad-CAM is computed from the ViT branch for the CWF-predicted class "
-            f"{class_names[cwf_index]}; the ViT branch argmax is {class_names[vit_index]}."
+            f"Grad-CAM is computed from the {img_short} branch for the CWF-predicted class "
+            f"{class_names[cwf_index]}; the {img_short} branch argmax is {class_names[vit_index]}."
         )
 
     with clinical_column:
@@ -1227,7 +1255,7 @@ def _render_case_prediction(
                     "Weighted pre-normalization term": prediction.xgb_weighted_term,
                 },
                 {
-                    "Branch": "ViT image",
+                    "Branch": img_col_name,
                     "Class-specific weight": 1.0 - prediction.xgb_weight,
                     "Branch probability": vit_probability,
                     "Weighted pre-normalization term": prediction.vit_weighted_term,
@@ -1674,7 +1702,6 @@ def main() -> None:
             "Upload case",
             "External evaluation",
             "Robustness laboratory",
-            "Synthetic benchmark",
             "Research reporting",
         ],
         label_visibility="collapsed",
@@ -1694,8 +1721,6 @@ def main() -> None:
         render_external_eval()
     elif page == "Robustness laboratory":
         render_robustness_lab()
-    elif page == "Synthetic benchmark":
-        render_synthetic_status()
     else:
         render_research_reporting()
 
