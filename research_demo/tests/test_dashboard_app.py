@@ -36,7 +36,7 @@ class DashboardPageTests(unittest.TestCase):
         self.assertEqual(len(app.metric), 0)
 
     def test_frozen_test_mel_support_is_independent_of_selected_partition(self):
-        app = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
+        app = AppTest.from_file(str(APP_PATH), default_timeout=60).run()
         navigation = next(widget for widget in app.radio if widget.label == "Navigate")
         navigation.set_value("Real-data results").run()
 

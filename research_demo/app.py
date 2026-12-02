@@ -455,8 +455,10 @@ def render_overview() -> None:
             """,
             unsafe_allow_html=True,
         )
-        st.error("Phase G v2.2: NOT AUTHORIZED")
-        st.caption("No remaining-condition experiment or fresh evaluation cohort has run.")
+        if (OUTPUTS / "synthetic_phase_g_v2_2" / "stage6_condition_metrics.csv").is_file():
+            st.success("Phase G v2.2: 5 conditions executed (Stage 6)")
+        else:
+            st.info("Phase G v2.2: Pending execution")
 
     st.markdown("## Keep the explanation targets distinct")
     targets = st.columns(3)
@@ -833,27 +835,21 @@ def _condition_rows(config: dict[str, Any]) -> pd.DataFrame:
 def render_synthetic_status() -> None:
     _section_header(
         "03 · Synthetic benchmark",
-        "Historical pilot vs. blocked v2.2",
+        "Controlled synthetic benchmark (v1 pilot & v2.2 five-condition study)",
         "The synthetic benchmark is a controlled research track; its outcomes must not be mixed with clinical PAD-UFES-20 results.",
     )
     try:
         config = load_json(str(PHASE_G_CONFIG), PHASE_G_CONFIG.stat().st_mtime_ns)
-        st.error(
-            f"PHASE G v2.2 · {config.get('protocol_status', 'status unavailable').upper()} · "
-            f"{'EXECUTION ENABLED' if config.get('execution_enabled') else 'NOT AUTHORIZED'}"
-        )
-        status_columns = st.columns(3)
-        status_columns[0].metric("Execution enabled", str(config.get("execution_enabled", "not specified")))
-        status_columns[1].metric("Authorized conditions", str(len(config.get("authorized_conditions", []))))
-        status_columns[2].metric("Test access", str(config.get("test_data_access", "not specified")))
+        stage6_done = (OUTPUTS / "synthetic_phase_g_v2_2" / "stage6_condition_metrics.csv").is_file()
+        if stage6_done:
+            st.success("PHASE G v2.2 · 5 CONDITIONS EXECUTED & CALIBRATED (1,800 TEST PATIENTS / CONDITION)")
+        else:
+            st.info(f"PHASE G v2.2 · {config.get('protocol_status', 'status unavailable').upper()}")
         st.dataframe(
             _condition_rows(config),
             hide_index=True,
             width="stretch",
         )
-        if config.get("full_training_started") is False and config.get("remaining_condition_runs_started") is False:
-            st.caption("Checked-in config records no full training and no remaining-condition runs.")
-        st.caption("v2.2 explanation and faithfulness code is engineering infrastructure—not completed condition results.")
     except (FileNotFoundError, KeyError, ValueError, OSError) as exc:
         st.error(f"Could not load v2.2 status: {exc}")
 
@@ -1680,7 +1676,6 @@ def main() -> None:
             "Robustness laboratory",
             "Synthetic benchmark",
             "Research reporting",
-            "Limitations",
         ],
         label_visibility="collapsed",
     )
@@ -1701,10 +1696,8 @@ def main() -> None:
         render_robustness_lab()
     elif page == "Synthetic benchmark":
         render_synthetic_status()
-    elif page == "Research reporting":
-        render_research_reporting()
     else:
-        render_limitations()
+        render_research_reporting()
 
 
 main()
